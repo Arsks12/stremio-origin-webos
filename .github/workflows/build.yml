@@ -1,0 +1,97 @@
+name: Build webOS IPK
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Harbor source-matching unit tests
+        run: |
+          gcc -std=c11 -D_GNU_SOURCE -DSB_BEST_PURE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -O2 \
+            -Isrc -Ithird_party/cjson \
+            tests/best/match_test.c src/core/best.c third_party/cjson/cJSON.c -lm -o /tmp/match_test
+          /tmp/match_test
+
+      - name: Setup Node & webOS ares-cli
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install ares-cli
+        run: npm install -g @webosose/ares-cli
+
+      - name: Install Zig 0.17.0 (Linux x86_64)
+        run: |
+          mkdir -p /tmp/zig-dl
+          curl -fsSL "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" -o /tmp/zig.tar.xz
+          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/zig.tar.xz -C /tmp/zig-dl --strip-components=1
+
+      - name: Setup webOS Buildroot NDK
+        uses: webosbrew/setup-webos-ndk-action@main
+        with:
+          install-location: /tmp/ndk
+
+      - name: Extract prebuilt libsbdts.so & libsbengine.so from v1.2.1 IPK
+        run: |
+          mkdir -p build/webos
+          curl -fsSL "https://github.com/stremio-origin/webos/releases/download/v1.2.1/tv.stremioorigin.app_1.2.1_arm.ipk" -o /tmp/orig.ipk
+          python3 - <<'PY'
+          import io, os, tarfile
+          data = open('/tmp/orig.ipk', 'rb').read()
+          assert data[:8] == b'!<arch>\n'
+          i = 8
+          wanted = {'libsbdts.so', 'libsbengine.so'}
+          while i < len(data):
+              h = data[i:i+60]
+              name = h[:16].decode().strip().rstrip('/')
+              size = int(h[48:58].decode().strip())
+              body = data[i+60:i+60+size]
+              i += 60 + size + (size & 1)
+              if name.startswith('data.tar'):
+                  mode = 'r:gz' if name.endswith('.gz') else 'r:xz' if name.endswith('.xz') else 'r:'
+                  with tarfile.open(fileobj=io.BytesIO(body), mode=mode) as tf:
+                      for m in tf.getmembers():
+                          base = os.path.basename(m.name)
+                          if base in wanted and m.isfile():
+                              out = os.path.join('build/webos', base)
+                              open(out, 'wb').write(tf.extractfile(m).read())
+                              os.chmod(out, 0o755)
+                              print('extracted', out)
+          for w in wanted:
+              assert os.path.isfile(os.path.join('build/webos', w)), f'missing {w}'
+          PY
+
+      - name: Build and package webOS IPK
+        env:
+          ZIG: /tmp/zig-dl/zig
+          SDK: /tmp/ndk/arm-webos-linux-gnueabi_sdk-buildroot/arm-webos-linux-gnueabi/sysroot
+          SB_RELEASE: "1"
+        run: |
+          chmod +x tools/build.sh tools/package.sh
+          ./tools/package.sh
+
+      - name: Upload IPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stremio-origin-webos-ipk
+          path: dist/*.ipk
+
+      - name: Publish Release IPK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.2.1-harbor' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Stremio Origin webOS (Harbor Source Matching)' }}
+          generate_release_notes: true
+          files: dist/*.ipk

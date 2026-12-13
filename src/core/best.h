@@ -68,15 +68,27 @@ typedef struct { char facts[128], meta[96], rel[256], warn[160]; int out; } Best
 void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, BestFacts *f);
 
 /* ---- choosing for Play ---- */
-/* Fetches the streams of type/vid and picks one: at once when every addon answered, else after up to 12 s
-   (30 s while nothing usable came). status(text) gets the quiet line for the player ("Choosing the best stream
-   · 12 found · waiting for 2 addons") and, at the end, the pick's summary. done(s, r) gets the pick, or s NULL
-   when nothing suits this TV ("No stream suits this TV. Pick one from the list"); s and r live only during
-   the call. Returns a token for best_choose_cancel. */
+/* Preferred / remembered source matching (Harbor parity, pure: unit-testable) */
+enum {
+  BEST_MATCH_NONE = 0,        /* general similarity only */
+  BEST_MATCH_FALLBACK = 1,    /* prev had no infoHash/bingeGroup/releaseGroup: same addon + res + lang + source + cached */
+  BEST_MATCH_EXACT_OTHER = 2, /* different addon: matching infoHash / bingeGroup / releaseGroup + compatible res & lang */
+  BEST_MATCH_EXACT_ADDON = 3  /* same addon: matching infoHash / bingeGroup / releaseGroup + compatible res & lang */
+};
+void best_rel_group(const Stream *s, char *out, size_t cap);
+void best_info_hash(const Stream *s, char *out, size_t cap);
+int  best_match_score(const Stream *cand, const Stream *prev, int *kindOut);
+int  best_has_lineage(const Stream *s);
+const Stream *best_pick_preferred(const Stream *const *list, int n, double durMin, const TvCaps *c,
+                                  double mbps, const Stream *prev, int minKind, BestRate *out, int *matchKind);
+
+/* Fetches the streams of type/vid and picks one: at once when every addon answered, else after up to 10-15 s
+   (30 s while nothing usable came). When playing a series episode (type == "series", id != vid) and a previous
+   series source was recorded, waits for that addon and prefers the matching lineage first. */
 typedef void (*BestStatusCb)(const char *text, void *ud);
 typedef void (*BestDoneCb)(const Stream *s, const BestRate *r, void *ud);
 void best_set_langs(const char *audio, const char *subs); /* the user's languages: streams in them first, ones naming only others last */
-unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud);
+unsigned best_choose(const char *type, const char *id, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud);
 void best_choose_cancel(unsigned tok);
 void best_skip(const char *url);       /* a stream that failed to play: left out of the next choices (until the app restarts) */
 

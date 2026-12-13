@@ -119,7 +119,7 @@ unsigned lib_version(void);             /* bumps on every change: boards rebuild
    lines) sent with every request for it; binge: behaviorHints.bingeGroup; size / hash: videoSize / videoHash */
 #define SB_URL_MAX 4096 /* some addons' debrid links run past 2 KB (their whole setup sealed in the address) */
 typedef struct { char addon[96], name[256], title[1024], url[SB_URL_MAX], filename[256]; int p2p;
-  char ext[512], hdrs[512], rhdrs[256], binge[96], hash[24]; double size; int notWeb, nsubs; } Stream;
+  char ext[512], hdrs[512], rhdrs[256], binge[96], hash[24], ih[48]; double size; int notWeb, nsubs; } Stream;
 typedef struct { char name[96]; Stream *items; int n; } StreamGroup;
 typedef void (*StreamPartCb)(StreamGroup *g, int groupIdx, void *ud);
 typedef void (*StreamDoneCb)(int total, void *ud);
@@ -129,13 +129,15 @@ const char *sb_host_class(const char *url); /* an addon's address as the logs sa
 /* the same, also told after each answer how many addons are still out of how many (the "waiting for N addons" line) */
 typedef void (*StreamAnsCb)(int pending, int count, void *ud);
 unsigned sb_streams_ex(const char *type, const char *vid, StreamPartCb part, StreamDoneCb done, StreamAnsCb ans, void *ud);
+int  sb_streams_addon_pending(unsigned tok, const char *addon);
 /* the addons that serve streams for this video, in the user's order (their names); then one of them alone, by that place */
 int sb_stream_addons(const char *type, const char *vid, char (*names)[96], int max);
 unsigned sb_streams_one(const char *type, const char *vid, int which, StreamPartCb part, StreamDoneCb done, void *ud);
 unsigned sb_streams_probe(const char *type, const char *vid, int which, StreamPartCb part, StreamDoneCb done, void *ud); /* the same for Taste's check: the answer kept 10 minutes for the stream list */
 void sb_stream_info(const Stream *s, char *out, size_t cap);
-/* the last played stream of a title/episode */
+/* the last played stream of a title/episode, and the last online source played for a series */
 int  sb_resume_stream(const char *id, const char *vid, Stream *out);
+int  sb_last_series_stream(const char *id, Stream *out);
 void sb_remember_stream(const char *id, const char *vid, const Stream *s);
 
 /* ---- subtitles ---- */

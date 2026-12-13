@@ -148,7 +148,7 @@ else
   $CXX $OPT -Wl,--gc-sections -Wl,-T,"$ROOT/tools/webos-relocs.ld" -o "$B/stremioorigin.dbg" "${OBJS[@]}" "$B/tp/libass.a" "$B/tp/libtp.a" $LIBS   # symbols kept: crash addresses resolve against it
   python3 "$ROOT/tools/relocs-check.py" "$B/stremioorigin.dbg"   # (webOS 3 starts it only with them together)
   python3 "$ROOT/tools/elfstrip.py" "$B/stremioorigin.dbg" "$B/stremioorigin" && chmod +x "$B/stremioorigin"   # the same link, stripped: crash addresses match the symbols byte for byte (two links came out apart)
-  BID=$(LC_ALL=C grep -ao 'SBBUILDID:[0-9a-f]\{32\}' "$B/stremioorigin.dbg" | head -1 | cut -c11-22)   # every build's debug copy kept by its id (the last 40): a crash from any build installed can be named
+  BID=$( { LC_ALL=C grep -ao -m1 'SBBUILDID:[0-9a-f]\{32\}' "$B/stremioorigin.dbg" || true; } | cut -c11-22)   # every build's debug copy kept by its id (the last 40): a crash from any build installed can be named
   if [ -n "$BID" ]; then mkdir -p "$ROOT/dist/dbg/builds"; cp "$B/stremioorigin.dbg" "$ROOT/dist/dbg/builds/$BID.dbg"; ls -t "$ROOT"/dist/dbg/builds/*.dbg | tail -n +41 | xargs rm -f; fi
   if [ -n "$BID" ]; then SYM="${SB_SYMBOLS:-$HOME/origin-build/symbols}/webos/$BID"; mkdir -p "$SYM" && cp "$B/stremioorigin.dbg" "$SYM/stremioorigin.dbg"; fi   # and in the private symbols folder, one per build id (crashlist.js resolves crash records through it; never pruned, never committed)
 fi

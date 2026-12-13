@@ -340,6 +340,204 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
   free(rs); free(tk); return s;
 }
 
+/* ---- Harbor-style preferred source matching (pure: unit-testable) -------------------------------- */
+static int is_hex_ch(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static int is_alnum_ch(unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
+static int copy_hex40(const char *p, char *out, size_t cap) {
+  if (!p || cap < 41) return 0;
+  for (int i = 0; i < 40; i++) if (!is_hex_ch(p[i])) return 0;
+  if (is_hex_ch(p[40])) return 0;
+  for (int i = 0; i < 40; i++) { char c = p[i]; out[i] = (char)(c >= 'A' && c <= 'F' ? c + 32 : c); }
+  out[40] = 0; return 1;
+}
+void best_info_hash(const Stream *s, char *out, size_t cap) {
+  if (!out || !cap) return; out[0] = 0;
+  if (!s) return;
+  if (s->ih[0] && copy_hex40(s->ih, out, cap)) return;
+  const char *u = s->url, *p;
+  if (!u[0]) return;
+  if (!strncmp(u, "p2p://", 6) && copy_hex40(u + 6, out, cap)) return;
+  if ((p = strstr(u, "ih=")) && copy_hex40(p + 3, out, cap)) return;
+  if ((p = strstr(u, "/torrents/")) && copy_hex40(p + 10, out, cap)) return;
+  for (const char *q = strchr(u, '/'); q; q = strchr(q + 1, '/')) if (copy_hex40(q + 1, out, cap)) return;
+}
+static int is_digits_only(const char *s) { if (!s || !*s) return 0; for (; *s; s++) if (!is_dig((unsigned char)*s)) return 0; return 1; }
+static int is_non_group_tok(const char *low) {
+  static const char *const BAD[] = {
+    "dl", "rip", "ray", "hd", "ma", "es", "hc", "hq", "ts", "tc", "cam", "scr", "hdcam", "hdts",
+    "x264", "x265", "h264", "h265", "avc", "hevc", "av1", "xvid", "divx", "10bit", "8bit", "12bit", "hi10", "hi10p",
+    "hdr", "hdr10", "hdr10p", "hdr10plus", "dv", "dovi", "sdr", "hlg", "uhd", "fhd", "qhd", "sd",
+    "480p", "576p", "720p", "1080p", "1440p", "2160p", "4320p", "4k", "2k", "8k",
+    "ac3", "eac3", "dd", "ddp", "dd5", "aac", "dts", "dtshd", "hdma", "truehd", "atmos", "opus", "flac", "mp3", "lpcm", "pcm",
+    "web", "webdl", "webrip", "bluray", "uhdbluray", "bdrip", "brrip", "remux", "hdtv", "dvdrip", "dvd",
+    "multi", "dual", "dualaudio", "sub", "subs", "subbed", "dub", "dubbed",
+    "eng", "english", "jpn", "fre", "spa", "ger", "ita", "rus", "kor", "chi", "hin", "ara",
+    "proper", "repack", "internal", "extended", "unrated", "uncut", "remastered", "hybrid", "v2", "v3",
+    "rd", "ad", "pm", "tb", "oc", "ed", "cached", "plus", "uncached", "torbox", "realdebrid", "alldebrid", NULL
+  };
+  if (!low || !*low) return 1;
+  if (is_digits_only(low)) return 1;
+  if (strlen(low) == 8) { int hx = 1; for (int i = 0; i < 8; i++) if (!is_hex_ch(low[i])) { hx = 0; break; } if (hx) return 1; } /* CRC32 */
+  for (int i = 0; BAD[i]; i++) if (!strcmp(low, BAD[i])) return 1;
+  return 0;
+}
+static void norm_alnum_lower(const char *src, size_t n, char *out, size_t cap) {
+  size_t o = 0;
+  for (size_t i = 0; i < n && src[i] && o + 1 < cap; i++) {
+    unsigned char c = (unsigned char)src[i];
+    if (is_alnum_ch(c)) out[o++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+  }
+  out[o] = 0;
+}
+static void trim_video_ext(char *b) {
+  static const char *const EXT[] = { ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".webm", NULL };
+  size_t l = strlen(b);
+  for (int i = 0; EXT[i]; i++) { size_t el = strlen(EXT[i]); if (l > el && ci_eq(b + l - el, EXT[i])) { b[l - el] = 0; return; } }
+}
+static int rel_group_line(const char *line, size_t len, char *out, size_t cap) {
+  if (!line || !len) return 0;
+  while (len && (*line == ' ' || *line == '\t')) { line++; len--; }
+  while (len && (line[len - 1] == ' ' || line[len - 1] == '\t' || line[len - 1] == '\r')) len--;
+  if (len < 4) return 0;
+  char b[512]; size_t n = len < sizeof b - 1 ? len : sizeof b - 1;
+  memcpy(b, line, n); b[n] = 0;
+  /* strip trailing debrid/resolution brackets or video file extension repeatedly */
+  for (int pass = 0; pass < 4; pass++) {
+    size_t l = strlen(b); while (l && (b[l - 1] == ' ' || b[l - 1] == '\t')) b[--l] = 0;
+    trim_video_ext(b); l = strlen(b);
+    if (l > 2 && (b[l - 1] == ']' || b[l - 1] == ')')) {
+      char op = b[l - 1] == ']' ? '[' : '(', *s = strrchr(b, op);
+      if (s && s > b && (s[-1] == ' ' || s[-1] == '.' || b[l - 1] == ']')) { *s = 0; continue; }
+    }
+    break;
+  }
+  size_t bl = strlen(b); while (bl && (b[bl - 1] == ' ' || b[bl - 1] == '\t')) b[--bl] = 0;
+  if (bl < 4) return 0;
+  /* 1. Trailing "-GROUP" at the end of the clean release stem */
+  char *dash = strrchr(b, '-');
+  if (dash && dash > b && dash[-1] != ' ' && dash[-1] != '\t' && dash[-1] != '-') {
+    const char *g = dash + 1;
+    char norm[32]; norm_alnum_lower(g, strlen(g), norm, sizeof norm);
+    int clean = *g != 0; for (const char *q = g; *q; q++) if (!is_alnum_ch((unsigned char)*q) && *q != '_') { clean = 0; break; }
+    if (clean && strlen(norm) >= 2 && strlen(norm) <= 14 && !is_non_group_tok(norm)) { snprintf(out, cap, "%s", norm); return 1; }
+  }
+  /* 2. Leading "[Group]" (common in anime releases), ignoring debrid badges like [RD+] */
+  if (b[0] == '[') {
+    const char *end = strchr(b + 1, ']');
+    if (end && (size_t)(end - (b + 1)) <= 32) {
+      char norm[32]; norm_alnum_lower(b + 1, (size_t)(end - (b + 1)), norm, sizeof norm);
+      if (strlen(norm) >= 2 && strlen(norm) <= 20 && !is_non_group_tok(norm)) { snprintf(out, cap, "%s", norm); return 1; }
+    }
+  }
+  return 0;
+}
+void best_rel_group(const Stream *s, char *out, size_t cap) {
+  if (!out || !cap) return; out[0] = 0;
+  if (!s) return;
+  if (s->filename[0] && rel_group_line(s->filename, strlen(s->filename), out, cap)) return;
+  const char *fields[2] = { s->title, s->name };
+  for (int f = 0; f < 2; f++) {
+    const char *p = fields[f];
+    while (p && *p) {
+      const char *e = strchr(p, '\n'); size_t l = e ? (size_t)(e - p) : strlen(p);
+      if (rel_group_line(p, l, out, cap)) return;
+      if (!e) break;
+      p = e + 1;
+    }
+  }
+}
+static const char *src_kind_of(const char *l) {
+  if (strstr(l, "remux")) return "remux";
+  if (strstr(l, "bluray") || strstr(l, "blu ray") || strstr(l, "bdrip") || strstr(l, "brrip")) return "bluray";
+  if (strstr(l, "webdl") || strstr(l, "web dl") || strstr(l, "webrip") || has_word(l, "web")
+      || has_word(l, "nf") || strstr(l, "amzn") || strstr(l, "dsnp") || strstr(l, "hmax") || strstr(l, "atvp")) return "web";
+  return strstr(l, "hdtv") ? "tv" : "";
+}
+static int cached_flag_of(const Stream *s, const char *raw, const char *low) {
+  if (s && s->p2p) return 0;
+  if (strstr(raw, "\xe2\x9a\xa1") || has_word(low, "cached")) return 1;
+  for (const char *p = raw; (p = strchr(p, '[')); p++) {
+    int n = 0; while (is_alnum_ch((unsigned char)p[1 + n])) n++;
+    if (n >= 2 && n <= 4 && p[1 + n] == '+' && p[2 + n] == ']') return 1;
+  }
+  return 0;
+}
+static int res_tier_of(int r) { return r >= 2160 ? 4 : r >= 1440 ? 3 : r >= 1080 ? 2 : r >= 720 ? 1 : r > 0 ? 0 : -1; }
+int best_has_lineage(const Stream *s) {
+  if (!s) return 0;
+  if (s->binge[0]) return 1;
+  char ih[48]; best_info_hash(s, ih, sizeof ih); if (ih[0]) return 1;
+  char rg[32]; best_rel_group(s, rg, sizeof rg); return rg[0] != 0;
+}
+int best_match_score(const Stream *cand, const Stream *prev, int *kindOut) {
+  if (kindOut) *kindOut = BEST_MATCH_NONE;
+  if (!cand || !prev) return 0;
+  char ia[2048], ib[2048], la[2048], lb[2048];
+  best_stream_info(prev, ia, sizeof ia); lower(ia, la, sizeof la); blank(la, "._-[]()");
+  best_stream_info(cand, ib, sizeof ib); lower(ib, lb, sizeof lb); blank(lb, "._-[]()");
+  int ra = res_n(best_res_of(ia)), rb = res_n(best_res_of(ib));
+  int resCompat = (!ra || !rb || ra == rb);
+  LangSet ma = langs_named(ia, la), mb = langs_named(ib, lb);
+  int langCompat = (!ma || !mb || (ma & mb) != 0);
+  int sameAddon = (prev->addon[0] && cand->addon[0] && !strcmp(prev->addon, cand->addon));
+  char iha[48], ihb[48]; best_info_hash(prev, iha, sizeof iha); best_info_hash(cand, ihb, sizeof ihb);
+  int ihMatch = (iha[0] && ihb[0] && !strcmp(iha, ihb));
+  int bingeMatch = (prev->binge[0] && cand->binge[0] && !strcmp(prev->binge, cand->binge));
+  char ga[32], gb[32]; best_rel_group(prev, ga, sizeof ga); best_rel_group(cand, gb, sizeof gb);
+  int grpMatch = (ga[0] && gb[0] && !strcmp(ga, gb));
+  const char *ka = src_kind_of(la), *kb = src_kind_of(lb);
+  int ca = cached_flag_of(prev, ia, la), cb = cached_flag_of(cand, ib, lb);
+  int hasPrevLineage = (iha[0] || prev->binge[0] || ga[0]);
+  int kind = BEST_MATCH_NONE;
+  if (resCompat && langCompat) {
+    if (ihMatch || bingeMatch || grpMatch) kind = sameAddon ? BEST_MATCH_EXACT_ADDON : BEST_MATCH_EXACT_OTHER;
+    else if (!hasPrevLineage && sameAddon && (!ka[0] || !kb[0] || !strcmp(ka, kb)) && ca == cb) kind = BEST_MATCH_FALLBACK;
+  }
+  if (kindOut) *kindOut = kind;
+  int sc = kind == BEST_MATCH_EXACT_ADDON ? 10000 : kind == BEST_MATCH_EXACT_OTHER ? 6000 : kind == BEST_MATCH_FALLBACK ? 4000 : 0;
+  if (sameAddon) sc += 400;
+  if (ihMatch) sc += 350;
+  if (bingeMatch) sc += 300;
+  if (grpMatch) sc += 220;
+  if (ma && mb) sc += (ma & mb) ? 120 : -260;
+  if (ra && rb) sc += (ra == rb) ? 100 : -80 * abs(res_tier_of(ra) - res_tier_of(rb));
+  else if (ra || rb) sc -= 20;
+  if (ka[0] && !strcmp(ka, kb)) sc += 40;
+  if (ca == cb) sc += ca ? 30 : 10;
+  char ha[32], hb[32], aa[32], ab[32]; best_hdr_of(ia, ha, sizeof ha); best_hdr_of(ib, hb, sizeof hb);
+  best_audio_of(ia, aa, sizeof aa); best_audio_of(ib, ab, sizeof ab);
+  aa[strcspn(aa, " ")] = 0; ab[strcspn(ab, " ")] = 0;
+  if (ha[0] && !strcmp(ha, hb)) sc += 25;
+  if (aa[0] && !strcmp(aa, ab)) sc += 15;
+  sc += (prev->p2p == cand->p2p) ? 20 : -20;
+  return sc;
+}
+const Stream *best_pick_preferred(const Stream *const *list, int n, double durMin, const TvCaps *c,
+                                  double mbps, const Stream *prev, int minKind, BestRate *out, int *matchKind) {
+  if (matchKind) *matchKind = BEST_MATCH_NONE;
+  if (!list || n <= 0 || !prev) return NULL;
+  if (!c) { c = best_caps(); if (!c) c = &FALLBACK; }
+  if (mbps < 0) mbps = best_net_mbps();
+  if (durMin <= 0) durMin = 100;
+  const Stream *best = NULL; BestRate bestR; memset(&bestR, 0, sizeof bestR);
+  int bestKind = -1, bestMs = -999999, bestNodec = 1;
+  for (int i = 0; i < n; i++) {
+    const Stream *s = list[i]; if (!s || !s->url[0]) continue;
+    BestRate r; if (!rate(s, c, mbps, durMin, &r, NULL)) continue;
+    int mk = BEST_MATCH_NONE, ms = best_match_score(s, prev, &mk);
+    if (mk < minKind) continue;
+    int better = !best || (!r.nodec && bestNodec)
+      || (r.nodec == bestNodec && (mk > bestKind
+        || (mk == bestKind && (ms > bestMs
+          || (ms == bestMs && (!s->p2p && best->p2p))
+          || (ms == bestMs && s->p2p == best->p2p && r.sc > bestR.sc)))));
+    if (better) { best = s; bestR = r; bestKind = mk; bestMs = ms; bestNodec = r.nodec; }
+  }
+  if (best && out) *out = bestR;
+  if (best && matchKind) *matchKind = bestKind;
+  return best;
+}
+
 #ifdef SB_BEST_PURE
 int best_dts_mode(void) { return 0; } /* the scoring test: Auto, as the web app scores */
 #endif
@@ -569,7 +767,7 @@ static unsigned long long skipped[24]; static int nSkipped;
 static unsigned long long url_hash(const char *u) { unsigned long long h = 1469598103934665603ull; for (; *u; u++) { h ^= (unsigned char)*u; h *= 1099511628211ull; } return h; }
 void best_skip(const char *url) { if (url && *url) skipped[nSkipped++ % 24] = url_hash(url); }
 static int was_skipped(const Stream *s) { unsigned long long h = url_hash(s->url); for (int i = 0; i < nSkipped && i < 24; i++) if (skipped[i] == h) return 1; return 0; }
-static struct { unsigned tok; int on, done, fin, wait, said3, t12, t30, dur; double t0; char type[16], vid[SB_VID]; Stream *all; int n, cap; BestStatusCb status; BestDoneCb cb; void *ud; } F;
+static struct { unsigned tok, streamTok; int on, done, fin, wait, said3, t12, t15, t30, dur, hasPrev; double t0; char type[16], id[SB_ID], vid[SB_VID]; Stream prev; Stream *all; int n, cap; BestStatusCb status; BestDoneCb cb; void *ud; } F;
 static void flow_end(void) { F.on = 0; free(F.all); F.all = NULL; F.n = F.cap = 0; }
 static void say(void) {
   if (!F.on || F.fin || !F.status) return; int slow = F.wait > 0 && app_now() - F.t0 > 2.8; char t[256], n[16]; /* only when it takes a while: some addons are slow */
@@ -581,11 +779,24 @@ static void say(void) {
 static void decide(int force) {
   if (!F.on || F.fin) return;
   double el = app_now() - F.t0;
-  if (!F.done && !force && el < 10) return;
   const Stream **l = F.n ? malloc(F.n * sizeof *l) : NULL; int nl = 0; for (int i = 0; i < F.n; i++) if (!was_skipped(&F.all[i])) l[nl++] = &F.all[i]; /* never one that just failed */
-  BestRate r; const Stream *b = best_pick(l, nl, F.dur, NULL, -1, &r); free(l);
+  BestRate r; memset(&r, 0, sizeof r); const Stream *b = NULL; int matched = 0, mk = BEST_MATCH_NONE;
+  if (F.hasPrev) {
+    int prefPend = F.prev.addon[0] ? sb_streams_addon_pending(F.streamTok, F.prev.addon) : 0;
+    const Stream *pb = best_pick_preferred(l, nl, F.dur, NULL, -1, &F.prev, BEST_MATCH_FALLBACK, &r, &mk);
+    int confirmedEarly = pb && (mk == BEST_MATCH_EXACT_ADDON || (!prefPend && (mk >= BEST_MATCH_EXACT_OTHER || (!best_has_lineage(&F.prev) && mk == BEST_MATCH_FALLBACK))));
+    if (!F.done && !force && !confirmedEarly) {
+      if (el < 10 || (prefPend && el < 15)) { free(l); return; }
+    }
+    if (pb) { b = pb; matched = 1; }
+  } else {
+    if (!F.done && !force && el < 10) { free(l); return; }
+  }
+  if (!b) b = best_pick(l, nl, F.dur, NULL, -1, &r);
+  free(l);
   if (!b) { if (!F.done && el < 30) return; F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
-  F.fin = 1; char info[2048]; best_stream_info(b, info, sizeof info); if (strlen(info) > 160) info[160] = 0; fprintf(stderr, "[best] %s | %s\n", r.sum, info);
+  F.fin = 1; char info[2048]; best_stream_info(b, info, sizeof info); if (strlen(info) > 160) info[160] = 0;
+  fprintf(stderr, "[best]%s %s | %s\n", matched ? (mk == BEST_MATCH_EXACT_ADDON ? " (same source)" : mk == BEST_MATCH_EXACT_OTHER ? " (same release)" : " (same addon)") : "", r.sum, info);
   if (F.status) F.status(r.sum, F.ud);
   Stream pick = *b; r.s = &pick; BestDoneCb cb = F.cb; void *ud = F.ud; flow_end(); if (cb) cb(&pick, &r, ud);
 }
@@ -599,12 +810,13 @@ static void on_part(StreamGroup *g, int gi, void *ud) {
 }
 static void on_ans(int pending, int count, void *ud) { (void)count; if ((unsigned)(uintptr_t)ud != F.tok) return; F.wait = pending; say(); }
 static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud != F.tok || !F.on) return; F.done = 1; decide(1); }
-static void on_caps(const TvCaps *c, void *ud) { (void)c; if (!F.on || (unsigned)(uintptr_t)ud != F.tok) return; sb_streams_ex(F.type, F.vid, on_part, on_done, on_ans, ud); }
-unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud) {
+static void on_caps(const TvCaps *c, void *ud) { (void)c; if (!F.on || (unsigned)(uintptr_t)ud != F.tok) return; F.streamTok = sb_streams_ex(F.type, F.vid, on_part, on_done, on_ans, ud); }
+unsigned best_choose(const char *type, const char *id, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud) {
   static unsigned tokN; flow_end(); memset(&F, 0, sizeof F);
   { const char *au = store_get("defaultAudioTrack", ""), *su = store_get("subsLang", ""); best_set_langs(au, su); } /* the user's audio and subtitle languages, for this choice */
   F.tok = ++tokN; F.on = 1; F.wait = -1; F.t0 = app_now(); F.dur = durMin > 0 ? durMin : 100; F.status = status; F.cb = done; F.ud = ud;
-  snprintf(F.type, sizeof F.type, "%s", type); snprintf(F.vid, sizeof F.vid, "%s", vid);
+  snprintf(F.type, sizeof F.type, "%s", type); snprintf(F.id, sizeof F.id, "%s", id ? id : ""); snprintf(F.vid, sizeof F.vid, "%s", vid);
+  if (!strcmp(F.type, "series") && F.id[0] && strcmp(F.id, F.vid)) F.hasPrev = sb_last_series_stream(F.id, &F.prev);
   unsigned tok = F.tok; say();
   best_caps_probe(on_caps, (void *)(uintptr_t)tok);
   return tok;
@@ -620,6 +832,7 @@ void best_tick(void) {
   if (F.on) { double el = app_now() - F.t0;
     if (!F.said3 && el >= 3) { F.said3 = 1; say(); }
     if (F.on && !F.t12 && el >= 10.1) { F.t12 = 1; decide(0); }
+    if (F.on && !F.t15 && el >= 15.1) { F.t15 = 1; decide(1); }
     if (F.on && !F.t30 && el >= 30.1) { F.t30 = 1; decide(1); } }
 }
 #endif

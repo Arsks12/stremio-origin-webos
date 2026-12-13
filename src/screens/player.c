@@ -144,7 +144,7 @@ static struct {
   /* the skip sources being asked (merged by rank when they have answered) */
   struct { unsigned tok; int pending, sent, nsrc, isEp, se, en, chapWait; double quickAt, endAt, d; struct { char url[440]; int kind, tries, live; double retryAt; } job[3]; struct { int rank; struct { int has; double s, e; } g[3]; } src[4]; } sk;
   /* next episode from the closest source */
-  int nextTried; struct { unsigned tok; int done, has; double bs, until; char vid[SB_VID], info[700], url[SB_URL_MAX], addon[96], binge[96]; Stream best; } nx;
+  int nextTried; struct { unsigned tok, streamTok; int done, has, bestKind, bestOk; double bs, until; char vid[SB_VID]; Stream prev, best; } nx;
   int ended; double endGoAt; double metaRetryAt; int wrong; /* 1: what plays is not the file this place was kept in (wrong_file), -1: it is, 0: not known yet */
   /* the paused screensaver, the file size, the picture size */
   double liveT0, steadyAt; /* the first frame came / playing steadily since */ double vidAt; /* the stream asked for (a channel with no picture 12 s on: its next stream) */
@@ -1485,48 +1485,26 @@ static char closeVid[SB_VID];
 static void play_stream(const Stream *s, const char *vid, double startAt);
 static void prepare(const char *vid, double startAt, int keepSubs);
 static int can_play(const Stream *s) { return !(s->p2p || !strncmp(s->url, "p2p://", 6)) || p2p_available(); } /* torrents need the engine library beside the app */
-static void rel_group(const char *s, char *out, size_t cap) { /* "-GROUP" at the end of a word (before .mkv / .mp4 / .avi) */
-  out[0] = 0; for (const char *p = s; (p = strchr(p, '-')); p++) { const char *q = p + 1; while (isalnum((unsigned char)*q)) q++; size_t n = q - p - 1; if (n < 2 || n > 12) continue;
-    const char *r = q; if (*r == '.' && (!strncasecmp(r + 1, "mkv", 3) || !strncasecmp(r + 1, "mp4", 3) || !strncasecmp(r + 1, "avi", 3))) r += 4;
-    if (*r && !isspace((unsigned char)*r)) { if (r == q) continue; r = q; if (*r && !isspace((unsigned char)*r)) continue; }
-    snprintf(out, cap, "%.*s", (int)n, p + 1); for (char *c = out; *c; c++) *c = (char)tolower((unsigned char)*c); return; }
-}
-static const char *src_kind(const char *label) {
-  char s[700]; lower(label, s, sizeof s); if (strstr(s, "remux")) return "remux"; if (strstr(s, "bluray") || strstr(s, "blu-ray") || strstr(s, "bdrip") || strstr(s, "brrip")) return "bluray";
-  int nf = 0; for (const char *p = s; (p = strstr(p, "nf")); p++) if (!isalnum((unsigned char)p[2]) && p[2] != '_') nf = 1;
-  if (strstr(s, "webdl") || strstr(s, "web-dl") || strstr(s, "webrip") || has_word(s, "web") || strstr(s, "amzn") || nf || strstr(s, "dsnp") || strstr(s, "hmax") || strstr(s, "atvp")) return "web";
-  return strstr(s, "hdtv") ? "tv" : "";
-}
-static int cached_flag(const char *label) { char s[700]; lower(label, s, sizeof s); if (strstr(s, "cached") || strstr(s, "\xe2\x9a\xa1")) return 1;
-  for (const char *p = s; (p = strchr(p, '[')); p++) { int n = 0; while (p[1 + n] >= 'a' && p[1 + n] <= 'z') n++; if (n >= 2 && n <= 3 && p[1 + n] == '+' && p[2 + n] == ']') return 1; } return 0; }
-static void info_hash(const char *u, char *out) { out[0] = 0; const char *p = NULL; if (!strncmp(u, "p2p://", 6)) p = u + 6; else if ((p = strstr(u, "ih="))) p += 3; else if ((p = strstr(u, "/torrents/"))) p += 10;
-  if (!p) return; int n = 0; while (n < 40 && isxdigit((unsigned char)p[n])) n++; if (n == 40) { for (int i = 0; i < 40; i++) out[i] = (char)tolower((unsigned char)p[i]); out[40] = 0; } }
-static int likeness(const Stream *s) {
-  char b[700]; sb_stream_info(s, b, sizeof b); const char *a = P.nx.info; int sc = 0;
-  if (P.nx.addon[0] && !strcmp(s->addon, P.nx.addon)) sc += 20;
-  static const char *RS[5] = { "SD", "720p", "1080p", "1440p", "4K" }; const char *r1 = res_of(a), *r2 = res_of(b);
-  if (*r1 && !strcmp(r1, r2)) sc += 30; else if (*r1 && *r2) { int i1 = 0, i2 = 0; for (int i = 0; i < 5; i++) { if (!strcmp(RS[i], r1)) i1 = i; if (!strcmp(RS[i], r2)) i2 = i; } sc -= 12 * abs(i1 - i2); }
-  char h1[32], h2[32]; hdr_of(a, h1, sizeof h1); hdr_of(b, h2, sizeof h2); if (!strcmp(h1, h2)) sc += 12;
-  char a1[48], a2[48]; audio_of(a, a1, sizeof a1); audio_of(b, a2, sizeof a2); a1[strcspn(a1, " ")] = 0; a2[strcspn(a2, " ")] = 0; if (*a1 && !strcmp(a1, a2)) sc += 10;
-  char g1[16], g2[16]; rel_group(a, g1, sizeof g1); rel_group(b, g2, sizeof g2); if (*g1 && !strcmp(g1, g2)) sc += 25;
-  const char *k1 = src_kind(a), *k2 = src_kind(b); if (*k1 && !strcmp(k1, k2)) sc += 10;
-  int c1 = cached_flag(a), c2 = cached_flag(b); if (c1 == c2) sc += c1 ? 15 : 5;
-  int p1 = !strncmp(P.nx.url, "p2p://", 6), p2 = !strncmp(s->url, "p2p://", 6); sc += p1 == p2 ? 15 : -15;
-  char x1[48], x2[48]; info_hash(P.nx.url, x1); info_hash(s->url, x2); if (*x1 && !strcmp(x1, x2)) sc += 60; /* the same season pack: the next file of the very same torrent */
-  return sc;
+static double match_cand_score(const Stream *s, const Stream *prev, int *kindOut, int *okOut) {
+  BestRate br; memset(&br, 0, sizeof br);
+  int ok = best_rate(s, NULL, -1, best_dur(P.meta, P.type), &br) && !br.nodec;
+  int mk = BEST_MATCH_NONE, ms = best_match_score(s, prev, &mk);
+  if (kindOut) *kindOut = mk;
+  if (okOut) *okOut = ok;
+  return (ok ? 100000.0 : 0.0) + (double)ms + br.sc * 0.01;
 }
 static unsigned nxTok;
 /* the next episode's seek previews made ahead: at 80 % of this one, its stream chosen as the next episode will choose
-   it (the closest to this one: likeness), its index read alone (no subtitles, nothing played) and 48 pictures made
+   it (the closest to this one: Harbor match rules), its index read alone (no subtitles, nothing played) and 48 pictures made
    from it, only while this one has a good buffer (seekprev's prep); kept on this device, so the next episode opens
    with them. A torrent never. */
 static struct { char vid[SB_VID], key[300]; unsigned tok; int has, done, prepped; double bs, at; Stream best; MkvSession *m; } NP;
 static void np_stop(void) { if (NP.m || NP.prepped) sp_prepare(NULL, NULL); if (NP.m) { mkv_close(NP.m); NP.m = NULL; } NP.tok++; NP.has = NP.done = NP.prepped = 0; }
-static int likeness_to_this(const Stream *s) { __typeof__(P.nx) keep = P.nx; snprintf(P.nx.info, sizeof P.nx.info, "%s", P.sname); snprintf(P.nx.addon, sizeof P.nx.addon, "%s", P.saddon); snprintf(P.nx.url, sizeof P.nx.url, "%s", P.st.url[0] ? P.st.url : P.url); int v = likeness(s); P.nx = keep; return v; }
 static void np_part(StreamGroup *g, int gi, void *ud) { (void)gi;
   if (P.open && (unsigned)(uintptr_t)ud == NP.tok && !NP.done) for (int i = 0; i < g->n; i++) { const Stream *s = &g->items[i]; if (!s->url[0] || s->p2p || strncmp(s->url, "http", 4)) continue;
-      int v = P.st.binge[0] && !strcmp(s->binge, P.st.binge) ? 1000 : likeness_to_this(s); if (!NP.has || v > NP.bs) { NP.bs = v; NP.best = *s; NP.has = 1; } }
+      double v = match_cand_score(s, &P.st, NULL, NULL); if (!NP.has || v > NP.bs) { NP.bs = v; NP.best = *s; NP.has = 1; } }
   free(g->items); }
+static void np_ans(int pending, int count, void *ud) { (void)pending; (void)count; (void)ud; }
 static void np_done(int total, void *ud) { (void)total; if (!P.open || (unsigned)(uintptr_t)ud != NP.tok || NP.done) return; NP.done = 1;
   if (!NP.has) { fprintf(stderr, "[player] next episode's previews: no direct or debrid stream for it\n"); return; }
   snprintf(NP.key, sizeof NP.key, "%s|%s|%.0f|0", P.id, NP.vid, NP.best.size); NP.m = mkv_open_keys(NP.best.url); NP.at = now_();
@@ -1534,30 +1512,49 @@ static void np_done(int total, void *ud) { (void)total; if (!P.open || (unsigned
 static void np_tick(void) {
   if (!P.open || !P.started || !P.live || P.isTrailer || P.isP2p || !P.next.has || !P.next.vid[0] || !prev_enabled() || !prev_available() || live_title()) return;
   double d = dur(); if (d < 600) return;
-  if (strcmp(NP.vid, P.next.vid)) { if (video_time() < d * 0.8) return; np_stop(); snprintf(NP.vid, sizeof NP.vid, "%s", P.next.vid); sb_streams(P.type, NP.vid, np_part, np_done, (void *)(uintptr_t)NP.tok); return; } /* (at 80 %: once for that episode) */
+  if (strcmp(NP.vid, P.next.vid)) { if (video_time() < d * 0.8) return; np_stop(); snprintf(NP.vid, sizeof NP.vid, "%s", P.next.vid); sb_streams_ex(P.type, NP.vid, np_part, np_done, np_ans, (void *)(uintptr_t)NP.tok); return; } /* (at 80 %: once for that episode) */
   if (NP.m && !NP.prepped) { if (mkv_key_count(NP.m) >= 4) { sp_prepare(NP.m, NP.key); NP.prepped = 1; } else if (mkv_dead(NP.m) || now_() - NP.at > 30) { mkv_close(NP.m); NP.m = NULL; } } }
 static void nx_finish(void) {
   if (!P.nx.tok || P.nx.done) return; P.nx.done = 1; P.nx.tok = 0;
-  if (P.nx.has) { Stream b = P.nx.best; play_stream(&b, P.nx.vid, 0); }
+  if (P.nx.has) {
+    fprintf(stderr, "[player] next episode: picked %s (%s)\n",
+      P.nx.bestKind == BEST_MATCH_EXACT_ADDON ? "exact source" : P.nx.bestKind == BEST_MATCH_EXACT_OTHER ? "same release" : P.nx.bestKind == BEST_MATCH_FALLBACK ? "same addon" : "closest likeness",
+      P.nx.best.addon);
+    Stream b = P.nx.best; play_stream(&b, P.nx.vid, 0);
+  }
   else { snprintf(closeVid, sizeof closeVid, "%s", P.nx.vid); close_player(1, 0); }
 }
 static void nx_part(StreamGroup *g, int gi, void *ud) {
   (void)gi; if (P.open && P.nx.tok && (unsigned)(uintptr_t)ud == P.nx.tok && !P.nx.done) {
-    /* the same bingeGroup is the addon's own word that it is the same kind of file: taken at once (the official rule) */
-    if (P.nx.binge[0]) for (int i = 0; i < g->n; i++) { const Stream *s = &g->items[i]; if (s->url[0] && can_play(s) && !strcmp(s->binge, P.nx.binge)) { P.nx.best = *s; P.nx.has = 1; P.nx.bs = 1000; free(g->items); fprintf(stderr, "[player] next episode: same binge group (%s)\n", P.nx.binge); nx_finish(); return; } }
-    for (int i = 0; i < g->n; i++) { const Stream *s = &g->items[i]; if (!s->url[0] || !can_play(s)) continue; int v = likeness(s); if (!P.nx.has || v > P.nx.bs) { P.nx.bs = v; P.nx.best = *s; P.nx.has = 1; } }
-    free(g->items); if (P.nx.has && P.nx.bs >= 95) nx_finish(); return; } /* same addon, quality, group: no need to wait for the slow ones */
+    for (int i = 0; i < g->n; i++) {
+      const Stream *s = &g->items[i]; if (!s->url[0] || !can_play(s)) continue;
+      int mk = BEST_MATCH_NONE, ok = 0;
+      double v = match_cand_score(s, &P.nx.prev, &mk, &ok);
+      if (!P.nx.has || v > P.nx.bs) { P.nx.bs = v; P.nx.best = *s; P.nx.bestKind = mk; P.nx.bestOk = ok; P.nx.has = 1; }
+    }
+    free(g->items);
+    if (P.nx.has && P.nx.bestOk) {
+      int prefPend = P.nx.prev.addon[0] ? sb_streams_addon_pending(P.nx.streamTok, P.nx.prev.addon) : 0;
+      int early = P.nx.bestKind == BEST_MATCH_EXACT_ADDON
+        || (!prefPend && (P.nx.bestKind >= BEST_MATCH_EXACT_OTHER || (!best_has_lineage(&P.nx.prev) && P.nx.bestKind == BEST_MATCH_FALLBACK)));
+      if (early) nx_finish();
+    }
+    return;
+  }
   free(g->items);
 }
+static void nx_ans(int pending, int count, void *ud) { (void)pending; (void)count; (void)ud; }
 static void nx_done(int total, void *ud) { (void)total; if (P.open && P.nx.tok && (unsigned)(uintptr_t)ud == P.nx.tok) nx_finish(); }
 static void next_auto(void) {
   if (!P.next.has) { go_next(); return; }
   mark_watched(); save_progress(1);
-  char nv[SB_VID], info[700], url[SB_URL_MAX], addon[96], binge[96]; snprintf(nv, sizeof nv, "%s", P.next.vid); snprintf(info, sizeof info, "%s", P.sname); snprintf(url, sizeof url, "%s", P.st.url[0] ? P.st.url : P.url); snprintf(addon, sizeof addon, "%s", P.saddon); snprintf(binge, sizeof binge, "%s", P.st.binge);
+  char nv[SB_VID]; snprintf(nv, sizeof nv, "%s", P.next.vid);
+  Stream prev = P.st; if (!prev.addon[0] && P.saddon[0]) snprintf(prev.addon, sizeof prev.addon, "%s", P.saddon);
+  if (!prev.url[0] && P.url[0]) snprintf(prev.url, sizeof prev.url, "%s", P.url);
   prepare(nv, 0, 0);
-  snprintf(P.nx.vid, sizeof P.nx.vid, "%s", nv); snprintf(P.nx.info, sizeof P.nx.info, "%s", info); snprintf(P.nx.binge, sizeof P.nx.binge, "%s", binge); snprintf(P.nx.url, sizeof P.nx.url, "%s", url); snprintf(P.nx.addon, sizeof P.nx.addon, "%s", addon);
+  snprintf(P.nx.vid, sizeof P.nx.vid, "%s", nv); P.nx.prev = prev;
   set_status(T("Finding the closest source\xe2\x80\xa6")); P.nx.tok = ++nxTok; if (!P.nx.tok) P.nx.tok = ++nxTok; P.nx.until = now_() + 15;
-  sb_streams(P.type, nv, nx_part, nx_done, (void *)(uintptr_t)P.nx.tok);
+  P.nx.streamTok = sb_streams_ex(P.type, nv, nx_part, nx_done, nx_ans, (void *)(uintptr_t)P.nx.tok);
 }
 static void go_next(void) {
   if (P.next.has && !P.nextTried) { P.nextTried = 1; next_auto(); }
@@ -2370,13 +2367,13 @@ int  player_waiting(void) { return P.open && !P.closing && !P.started && !P.fail
 static void try_next(void) {
   fprintf(stderr, "[player] trying the next stream\n"); prepare(P.vid, 0, 0);
   set_status(T("Choosing the best stream")); bestSess++;
-  bestTok = best_choose(P.type, P.vid, best_dur(P.meta, P.type), on_best_status, on_best_done, (void *)(uintptr_t)bestSess);
+  bestTok = best_choose(P.type, P.id, P.vid, best_dur(P.meta, P.type), on_best_status, on_best_done, (void *)(uintptr_t)bestSess);
 }
 void player_cast_best(const char *type, const char *id, const char *vid, double pos) { player_choose_best(type, id, vid); bestPos = pos > 0 ? pos : 0; }
 void player_choose_best(const char *type, const char *id, const char *vid) {
   bestPos = -1; open_title(type, id); prepare(vid, 0, 0);
   set_status(T("Choosing the best stream")); bestSess++;
-  bestTok = best_choose(type, P.vid, best_dur(P.meta, type), on_best_status, on_best_done, (void *)(uintptr_t)bestSess);
+  bestTok = best_choose(type, P.id, P.vid, best_dur(P.meta, type), on_best_status, on_best_done, (void *)(uintptr_t)bestSess);
 }
 /* a channel's name and pictures from its card, for one no addon describes (its details, when they come, take over) */
 void player_reapply_window(void) { if (P.open) apply_aspect(); } /* (the hub gives the picture back) */
