@@ -39,6 +39,9 @@ jobs:
           tar -xJf /tmp/zig.tar.xz -C /tmp/zig-dl --strip-components=1
 
       - name: Setup webOS Buildroot NDK
+        run: mkdir -p /tmp/ndk
+
+      - name: Download & extract webOS Buildroot NDK
         uses: webosbrew/setup-webos-ndk-action@main
         with:
           install-location: /tmp/ndk
@@ -76,9 +79,12 @@ jobs:
       - name: Build and package webOS IPK
         env:
           ZIG: /tmp/zig-dl/zig
-          SDK: /tmp/ndk/arm-webos-linux-gnueabi_sdk-buildroot/arm-webos-linux-gnueabi/sysroot
           SB_RELEASE: "1"
         run: |
+          LIBSDL=$(find /tmp/ndk -name 'libSDL2.so' | head -1)
+          test -n "$LIBSDL"
+          export SDK="$(cd "$(dirname "$LIBSDL")/../.." && pwd)"
+          echo "Resolved SDK=$SDK"
           chmod +x tools/build.sh tools/package.sh
           ./tools/package.sh
 
