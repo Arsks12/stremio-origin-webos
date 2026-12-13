@@ -94,10 +94,14 @@ jobs:
           name: stremio-origin-webos-ipk
           path: dist/*.ipk
 
+      - name: Read app version
+        id: meta
+        run: echo "version=$(python3 -c "import json; print(json.load(open('pkg/appinfo.json'))['version'])")" >> "$GITHUB_OUTPUT"
+
       - name: Publish Release IPK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.2.1-harbor' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Stremio Origin webOS (Harbor Source Matching)' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}-harbor', steps.meta.outputs.version) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('Stremio Origin webOS v{0} (Harbor Source Matching)', steps.meta.outputs.version) }}
           generate_release_notes: true
           files: dist/*.ipk
