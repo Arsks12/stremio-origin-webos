@@ -1098,6 +1098,7 @@ static int stream_parse(Stream *o, const cJSON *s, const char *addon) {
 typedef struct { unsigned tok; int pending, total, cancelled, count, keep, pendOverflow; char vid[SB_VID];
   char addons[REQ_ADDONS_MAX][96]; unsigned long long pendMask;
   StreamPartCb part; StreamDoneCb done; StreamAnsCb ans; void *ud; cJSON *own; } StreamReq;
+typedef struct { StreamReq *req; int idx, done; char name[96]; Uint32 at; } StreamPart; /* (at: when it was asked, for the answer's line in the log) */
 static StreamReq *activeReqs[8];
 static void req_register(StreamReq *r) { for (int i = 0; i < 8; i++) if (!activeReqs[i]) { activeReqs[i] = r; return; } activeReqs[0] = r; }
 static void req_unregister(StreamReq *r) { for (int i = 0; i < 8; i++) if (activeReqs[i] == r) activeReqs[i] = NULL; }
@@ -1115,7 +1116,6 @@ int sb_streams_addon_pending(unsigned tok, const char *addon) {
 static struct { char vid[SB_VID]; int idx; Uint32 at; cJSON *arr; unsigned gen; } KEPT[KEPT_N];
 static void kept_put(const char *vid, int idx, const cJSON *arr) { int k = 0; for (int i = 1; i < KEPT_N; i++) if (KEPT[i].at < KEPT[k].at) k = i; cJSON_Delete(KEPT[k].arr); snprintf(KEPT[k].vid, sizeof KEPT[k].vid, "%s", vid); KEPT[k].idx = idx; KEPT[k].at = SDL_GetTicks() | 1; KEPT[k].arr = cJSON_Duplicate(arr, 1); KEPT[k].gen = addon_gen(); }
 static const cJSON *kept_get(const char *vid, int idx) { for (int i = 0; i < KEPT_N; i++) if (KEPT[i].arr && KEPT[i].idx == idx && KEPT[i].gen == addon_gen() && !strcmp(KEPT[i].vid, vid) && SDL_GetTicks() - KEPT[i].at < 600000) return KEPT[i].arr; return NULL; }
-typedef struct { StreamReq *req; int idx, done; char name[96]; Uint32 at; } StreamPart; /* (at: when it was asked, for the answer's line in the log) */
 static unsigned streamTok;
 static void streams_answer(StreamPart *p, const cJSON *arr) {
   StreamReq *r = p->req; const cJSON *s;
